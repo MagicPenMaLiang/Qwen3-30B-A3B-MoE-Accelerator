@@ -1,0 +1,38 @@
+# SBT / Scala
+target/
+project/project/
+project/target/
+bin/
+lib_managed/
+src_managed/
+sbt-launch.jar
+.history
+.lib/
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+
+# Vivado
+vivado_project/
+vivado_report/
+.Xil/
+*.log
+*.jou
+*.pb
+*.str
+vivado_out/
+
+# Simulation
+simWorkspace/
+verilator/
+*.vcd
+*.ghw
+
+# Generated RTL (keep only if you want to ship pre-built Verilog)
+# Qwen3TopWrapper.v
+# StreamingTopK.v
+# ... (standard practice is to keep RTL out and generate from Scala)
