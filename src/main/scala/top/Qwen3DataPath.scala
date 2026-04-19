@@ -1,0 +1,664 @@
+package top
+
+import adapter.FlowMux
+import attn.KvScaleZeroPacker
+import busdemux.AxiBusDistributor
+import cfgGen._
+import mlp._
+import residual._
+import spinal.core.Component.push
+import spinal.core._
+import spinal.core.sim._
+import spinal.lib._
+import spinal.lib.bus.amba4.axis._
+import util._
+import spinal.lib.bus.amba4.axi._
+import spinal.lib.bus.amba4.axis._
+import schedule.Qwen3LLMCfg
+
+import scala.language.postfixOps
+
+class Qwen3DataPath(
+                baseAddr: Int,
+                cmdAddrWidth: Int,
+                splitBaseAddr: (BigInt, BigInt),
+                id: Int,
+                numOfCore: Int = 1,
+
+                busWidth: Int,
+                sgSplit: Int,
+
+                dim: Int,
+                head: Int,
+                headDim: Int,
+                predDim: Int,
+                mlpDim: Int,
+                maxToken: Int,
+                layer: Int,
+                ropePoint: Int,
+                sqrtHeadDim: Int,
+                vocabSize: Int,
+
+                ropeTagMap: List[(Int, Int)],
+                quantTagMap: List[(Int, Int)],
+                softmaxTag: (Int, Int, Int),
+                lnInTagMap: List[(Int, Int)],
+                zeroFilterTagMap: List[(Int, Int)],
+
+                logitsTag: (Int, Int),
+                resAddTag: Int,
+                vLocalTag: Int,
+                normFilterTag: Int,
+                resOut2NodeTag: Int,
+                p2sOut2NodeTag: List[Int],
+                index2NodeTag: Int,
+                index2UgTag: (Int, Int, Int),
+
+                attnLnTag: Int,
+                logitsLnTag: Int,
+                lmHeadParamTag: Int,
+                attnVParamTag: Int,
+                mlpDParamTag: Int,
+                kvInTag: List[Int],
+
+                lnScaleBusTag: List[Int],
+                denseBusTag: List[Int],
+                kvCacheBusTag: List[Int],
+                sparseDotTagMap: List[(Int, Int, Int)],
+                sparseAxpyTagMap: List[(Int, Int, Int)],
+                denseCfgTag: List[Int],
+                sparseCfgTag: List[Int],
+                lnSqrCfgTag: List[Int],
+                kvCfgTag: (Int, Int),
+                mlpGTag: (Int, Int),
+
+                qkMulTag: (Int, Int, Int),
+                ugMulTag: (Int, Int, Int),
+                axpyTensorInTag: (Int, Int, Int),
+                axpyParamInTag: List[Int],
+                tokenTag: (Int, Int, Int),
+                vTensorTag: (Int, Int),
+
+                zeroFilterTag2SeqLen: List[(Int, Int)],
+
+                vecIn2ResTag: List[Int],
+                vecIn2ScalarTag: List[Int],
+                serial2VecOutTag: List[Int],
+                busIn2VecOutTag: List[Int],
+                engine2VecOutTag: List[Int],
+                lnOut2VecTag: List[Int],
+                dotOut2VecTag: List[Int],
+                rope2VecTag: Int,
+                dotOut2NodeTag: List[Int],
+                cfgInsertTag: (Int, Int, Int, Int),
+
+                mul_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                add_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                sub_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                div_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                acc_func: Flow[Fragment[Bits]] => Flow[Fragment[Bits]],
+                act_func: Flow[Bits] => Flow[Bits],
+                mul_func_block: (Stream[Bits], Stream[Bits]) => Stream[Bits],
+
+                rope_highPcs_mul_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                rope_toInt_func: Flow[Bits] => Flow[Bits],
+                rope_fromInt_func: Flow[Bits] => Flow[Bits],
+
+                quant_conv_func: Flow[Bits] => Flow[Bits],
+                deQuant_int4_conv_func: Flow[Bits] => Flow[Bits],
+                deQuant_int8_conv_func: Flow[Bits] => Flow[Bits],
+
+                add_latency: Int,
+                mul_latency: Int,
+                acc_latency: Int,
+                exp_latency: Int,
+                div_latency: Int,
+                deQuant_latency: Int,
+
+                expo_func: Flow[Bits] => Flow[Bits],
+                rsqrt_func: Flow[Bits] => Flow[Bits],
+                lt_func: (Flow[Bits], Flow[Bits]) => Flow[Bool],
+
+                fp16toFp32_func: Flow[Bits] => Flow[Bits],
+                fp16toFp32_func_block: Stream[Bits] => Stream[Bits],
+                fp32toFp16_func: Flow[Bits] => Flow[Bits],
+                fp32mul_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                fp32mul_func_block: (Stream[Bits], Stream[Bits]) => Stream[Bits],
+                fp32acc_func: Flow[Fragment[Bits]] => Flow[Fragment[Bits]],
+                fp32rsqrt_func: Flow[Bits] => Flow[Bits],
+                fp32add_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                fp32exp_func: Flow[Bits] => Flow[Bits],
+                fp32div_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                fp32lt_func: (Flow[Bits], Flow[Bits]) => Flow[Bool],
+                fp32sub_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                mix_mul_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+                add_conv_func: (Flow[Bits], Flow[Bits]) => Flow[Bits],
+
+                toFp32_latency: Int,
+                toFp16_latency: Int,
+                fp32Mul_latency: Int,
+                fp32Add_latency: Int,
+                fp32Acc_latency: Int,
+                fp32Exp_latency: Int,
+                fp32Div_latency: Int,
+
+                dotMaxFirstDim: Int,
+                axpyMaxFirstDim: Int,
+                wkvOutFifoDepth: Int,
+                vecP2sFifoDepth: Int,
+                vecOutFifoDepth: Int,
+                dataMoverSplit: Int = 1
+              ) extends Component {
+
+  // === 常量定义提前，防止初始化顺序导致 NPE ===
+  val width = 16
+  val bankLen = busWidth / 4
+  val kvQuantWidth = 8
+  val quantMaxIntFP16Init = 0x5bf8
+  val idWidth = log2Up(numOfCore)
+
+  val io = new Bundle {
+    val tokenIndex = slave(Stream(util.AxiFrame(Bits(16 bits), userBit = 6)))
+    val m_axi = if (dataMoverSplit == 1) master(Axi4(
+      Axi4Config(
+        addressWidth = cmdAddrWidth,
+        dataWidth = busWidth,
+        idWidth = 4,
+        useBurst = true,
+        useCache = true,
+        useId = true,
+        useLen = true,
+        useProt = true,
+        useSize = true,
+        arUserWidth = 4,
+        awUserWidth = 4,
+        useLast = true,
+        useResp = true,
+        useLock = false,
+        useQos = false,
+        useRegion = false
+      )
+    )) else null
+    val toAxiLite = new Bundle {
+      val tokenCnt = out Bits (16 bits)
+      val argMaxVld = out Bool()
+      val argMaxIndex = out Bits (16 bits)
+      val prefill = out Bool()
+      val layerCnt = out Bits (8 bits)
+      val debugScalar = out Bits (16 bits) 
+    }
+  }
+
+  val aresetn = in Bool()
+
+  val cmdGen = new GenMemCmdLenAlign(
+    numOfCore = numOfCore,
+    busWidth = busWidth,
+    dim = dim,
+    mlpDim = mlpDim,
+    predDim = predDim,
+    head = head,
+    layer = layer,
+    vocabSize = vocabSize,
+    maxToken = maxToken,
+    baseAddr = baseAddr,
+    extTokenTag = tokenTag,
+    dmaSplit = dataMoverSplit
+  )
+
+  val tokenIndexPipe = io.tokenIndex.toFlow.m2sPipe
+  val tokenIndexFifo = new StreamFifo(util.AxiFrame(Bits(16 bits), userBit = 6), 64, forFMax = true)
+  tokenIndexFifo.io.push.valid := tokenIndexPipe.valid
+  tokenIndexFifo.io.push.payload.tdata := tokenIndexPipe.tdata
+  tokenIndexFifo.io.push.payload.tuser := tokenIndexPipe.tuser
+  cmdGen.io.tokenIndex << tokenIndexFifo.io.pop
+
+  val postFix = if (cmdAddrWidth == 32) "" else "b" + cmdAddrWidth.toString
+  val dmaMig = if (dataMoverSplit == 1) new AXIDataMoverWrapper(
+    busWidth, busWidth, busWidth,
+    "AxiDatamover" + busWidth.toString + postFix, cmdBytes = 5 + cmdAddrWidth / 8
+  ) else null
+
+  val kvCacheLen = dim / head * maxToken / dataMoverSplit
+  val kvSzLen = 4 * maxToken / dataMoverSplit
+  val mlpULen = cmdGen.mmap.mlpDenseU_totalLen / dataMoverSplit
+  val mlpDLen = cmdGen.mmap.mlpDenseD_totalLen / dataMoverSplit
+
+  val splitMapList = List(0, kvCacheLen, kvSzLen, 0, mlpULen.toInt, mlpDLen.toInt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  val dmaHp = if (dataMoverSplit > 1) new SplitAxiDatamover(
+    busWidth, dataMoverSplit, 512, offsetTable = splitMapList, addressWidth = cmdAddrWidth
+  ) else null
+
+  val mm2sCmdReMap = if (cmdAddrWidth != 32) new AddressRemap(splitBaseAddr._1, splitBaseAddr._2, 32, cmdAddrWidth, cmdGen.mmap.denseWhereToSplit) else null
+  val s2mmCmdReMap = if (cmdAddrWidth != 32) new AddressRemap(splitBaseAddr._1, splitBaseAddr._2, 32, cmdAddrWidth, cmdGen.mmap.denseWhereToSplit) else null
+
+  if (cmdAddrWidth != 32) {
+    mm2sCmdReMap.io.input << cmdGen.io.mm2sCmd
+    s2mmCmdReMap.io.input << cmdGen.io.s2mmCmd
+  }
+
+  val mm2sCmdLocal = if (cmdAddrWidth == 32) cmdGen.io.mm2sCmd else mm2sCmdReMap.io.output
+  val s2mmCmdLocal = if (cmdAddrWidth == 32) cmdGen.io.s2mmCmd else s2mmCmdReMap.io.output
+
+  if (dataMoverSplit == 1) {
+    dmaMig.io.m_axi_s2mm_aresetn := aresetn
+    dmaMig.io.m_axi_mm2s_aresetn := aresetn
+    dmaMig.io.m_axis_s2mm_cmdsts_aresetn := aresetn
+    dmaMig.io.m_axis_mm2s_cmdsts_aresetn := aresetn
+
+    cmdGen.io.mm2s << dmaMig.io.m_axis_mm2s
+    dmaMig.io.s_axis_s2mm << cmdGen.io.s2mm.queue(512)
+    dmaMig.io.s_axis_mm2s_cmd.arbitrationFrom(mm2sCmdLocal)
+    dmaMig.io.s_axis_mm2s_cmd.data := mm2sCmdLocal.payload
+    dmaMig.io.s_axis_s2mm_cmd.arbitrationFrom(s2mmCmdLocal)
+    dmaMig.io.s_axis_s2mm_cmd.data := s2mmCmdLocal.payload
+
+    io.m_axi << dmaMig.io.m_axi
+    dmaMig.io.m_axi.r.id.removeAssignments()
+    dmaMig.io.m_axi.b.id.removeAssignments()
+    dmaMig.io.m_axis_s2mm_sts.freeRun()
+    dmaMig.io.m_axis_mm2s_sts.freeRun()
+  }
+
+  val axi = new AxiBusDistributor(
+    busWidth = busWidth,
+    dim = dim,
+    numOfCore = numOfCore,
+    scaleBanks = dim / numOfCore * 16 / busWidth,
+    maxToken = maxToken,
+    lnScaleBusTag = lnScaleBusTag,
+    denseBusTag = denseBusTag,
+    kvCacheBusTag = kvCacheBusTag,
+    sparseDotTagMap = sparseDotTagMap,
+    sparseAxpyTagMap = sparseAxpyTagMap,
+    denseCfgTag = denseCfgTag,
+    sparseCfgTag = sparseCfgTag,
+    lnSqrCfgTag = lnSqrCfgTag,
+    kvCfgTag = kvCfgTag,
+    mlpGTag = mlpGTag,
+    fp16ToFp32 = fp16toFp32_func_block
+  )
+
+  val attn = new AttnSubMod(
+    busWidth = busWidth,
+    head = head,
+    numOfCore = numOfCore,
+    headDim = headDim,
+    sqrtHeadDim = sqrtHeadDim,
+    ropePoint = ropePoint,
+    quantWidth = kvQuantWidth,
+    quantMaxIntFP16Init = quantMaxIntFP16Init,
+    maxToken = maxToken,
+    ropeTagMap = ropeTagMap,
+    quantTagMap = quantTagMap,
+    softmaxTag = softmaxTag,
+    qkMulTag = qkMulTag,
+    mul_func = mul_func,
+    add_func = add_func,
+    sub_func = sub_func,
+    div_func = div_func,
+    acc_func = acc_func,
+    highPcs_mul_func = rope_highPcs_mul_func,
+    toInt_func = rope_toInt_func,
+    fromInt_func = rope_fromInt_func,
+    lt_func = lt_func,
+    convert_func = quant_conv_func,
+    exp_func = expo_func,
+    mix_mul_func = mix_mul_func,
+    add_conv_func = add_conv_func,
+    fp32ToFp16Latency = toFp16_latency,
+    fp16ToFp32 = fp16toFp32_func,
+    fp32ToFp16 = fp32toFp16_func,
+    fp32_lt_func = fp32lt_func,
+    fp32_sub_func = fp32sub_func,
+    fp32_acc_func = fp32acc_func,
+    fp32_div_func = fp32div_func,
+    fp32_exp_func = fp32exp_func
+  )
+
+  val ln = new NormSubModNew(
+    id = id,
+    dim = dim,
+    numOfCore = numOfCore,
+    lnInTagMap = lnInTagMap,
+    attnLnTag = attnLnTag,
+    logitsLnTag = logitsLnTag,
+    fp16toFp32_func = fp16toFp32_func,
+    fp16toFp32_func_block = fp16toFp32_func_block,
+    fp32toFp16_func = fp32toFp16_func,
+    fp32mul_func = fp32mul_func,
+    fp32mul_func_block = fp32mul_func_block,
+    fp32acc_func = fp32acc_func,
+    fp32rsqrt_func = fp32rsqrt_func
+  )
+
+  val sOut = new ScalarOutSubMod(
+    mlpDim = mlpDim,
+    width = width,
+    actLatency = 0,
+    siluLatency = fp32Exp_latency + fp32Add_latency + fp32Div_latency + toFp32_latency + toFp16_latency,
+    index2UgTag = index2UgTag,
+    ugMulTag = ugMulTag,
+    filterTagMap = zeroFilterTagMap,
+    tagSeqLenMap = zeroFilterTag2SeqLen,
+    axpyInTag = axpyTensorInTag,
+    act_func = act_func,
+    mul_func = mul_func,
+    lt_func = lt_func
+  )
+
+  val busIn = new BusInSubModNew(
+    busWidth = busWidth,
+    width = width,
+    bankLen = bankLen,
+    numOfCore = numOfCore,
+    dim = dim,
+    layer = layer,
+    split = sgSplit,
+    mlpOutTag = vecIn2ResTag.head,
+    kvInTag = kvInTag,
+    toResTag = vecIn2ResTag,
+    toConvertTag = vecIn2ScalarTag,
+    wkvOutFifoDepth = wkvOutFifoDepth,
+    vecP2sFifoDepth = vecP2sFifoDepth,
+    convert_latency = deQuant_latency,
+    int4_conv = deQuant_int4_conv_func,
+    int8_conv = deQuant_int8_conv_func
+  )
+
+  val vecOut = new VecOutSubMod(
+    width = width,
+    dim = dim,
+    head = head,
+    layer = layer,
+    numOfCore = numOfCore,
+    bankLen = bankLen,
+    fifoDepth = vecOutFifoDepth,
+    split = sgSplit,
+    lnOutGateTag = lnOut2VecTag,
+    dotOutGateTag = dotOut2VecTag,
+    ropeOutGateTag = rope2VecTag,
+    vLocalTag = vLocalTag,
+    serial2VecOutTag = serial2VecOutTag,
+    busIn2VecOutTag = busIn2VecOutTag,
+    engine2VecOutTag = engine2VecOutTag,
+    sqrtHeadDim = sqrtHeadDim,
+    mul_func = mul_func
+  )
+
+  val resBuf = new ResidualBuffer(
+    dim = dim,
+    numOfCore = numOfCore,
+    width = width,
+    bankLen = bankLen,
+    split = sgSplit
+  )
+
+  val resAdd = new SerialResAdd(
+    id = id,
+    dim = dim,
+    numOfCore = numOfCore,
+    width = width,
+    addLatency = add_latency,
+    resAddTag = resAddTag,
+    add_func = add_func
+  )
+
+  val engine = new MulAddSGNew(
+    numOfCore = numOfCore,
+    split = sgSplit,
+    width = width,
+    bankLen = bankLen,
+    dotMaxFirstDim = dotMaxFirstDim,
+    axpyMaxFirstDim = axpyMaxFirstDim,
+    mul_latency = mul_latency,
+    add_latency = add_latency,
+    acc_latency = acc_latency,
+    add_func = add_func,
+    acc_func = acc_func,
+    mul_func_nonblock = mul_func,
+    mul_func_block = mul_func_block,
+
+    toFp32_func = fp16toFp32_func,
+    toFp32_func_block = fp16toFp32_func_block,
+    toFp16_func = fp32toFp16_func,
+    fp32Mul_func = fp32mul_func,
+    fp32Add_func = fp32add_func,
+
+    fp32Acc_func = fp32acc_func,
+    toFp32_latency = toFp32_latency,
+    toFp16_latency = toFp16_latency,
+    fp32Mul_latency = fp32Mul_latency,
+    fp32Add_latency = fp32Add_latency,
+    fp32Acc_latency = fp32Acc_latency
+  )
+
+  val szPacker = new KvScaleZeroPacker(
+    busWidth = busWidth,
+    head = head / numOfCore,
+    layer = layer
+  )
+
+  val cfgGen = new GenCfg(
+    dim = dim,
+    mlpDim = mlpDim,
+    predDim = predDim,
+    vocabSize = vocabSize,
+    head = head,
+    layer = layer,
+    bankLen = bankLen,
+    numOfCore = numOfCore,
+    maxToken = maxToken
+  )
+
+  val stateGen = new StateGen(
+    busInVecCnt = dim * width / busWidth / numOfCore,
+    engineOutVecCnt = dim / bankLen / numOfCore,
+    dotOutVecCnt = dim / numOfCore,
+    layer = layer,
+    head = head,
+    numOfCore = numOfCore,
+    maxToken = maxToken,
+    lmHeadParamTag = lmHeadParamTag,
+    attnVParamTag = attnVParamTag,
+    mlpDParamTag = mlpDParamTag,
+    tokenTag = tokenTag,
+    mlpTensorTag = busIn2VecOutTag.head,
+    vTensorTag = vTensorTag
+  )
+
+  val cfgInsert = new InsertCfg(
+    insertTag = cfgInsertTag
+  )
+
+  val moe = new MoeSubMod(
+    numExperts = Qwen3LLMCfg.expertNum,
+    topK = Qwen3LLMCfg.expertTopK,
+    hiddenDim = dim,
+    width = width,
+    mul_func = mul_func,
+    add_func = add_func
+  )
+
+  val sample = new GreedySampler(
+    width = width,
+    vocabSize = vocabSize,
+    logitsTag = logitsTag,
+    lt_func = lt_func
+  )
+  sample.io.logits.valid.simPublic()
+
+  val siluAct = new SiluFp32(
+    exp_latency = fp32Exp_latency,
+    add_latency = fp32Add_latency,
+    div_func = fp32div_func,
+    add_func = fp32add_func,
+    exp_func = fp32exp_func,
+    toFp32_func = fp16toFp32_func,
+    toFP16_func = fp32toFp16_func
+  )
+
+  moe.io.gateLogit.valid := engine.io.scalarOut.valid && engine.io.scalarOut.tuser === mlpGTag._1
+  moe.io.gateLogit.payload := engine.io.scalarOut.tdata
+  moe.io.startSort := stateGen.status.prefill
+  cmdGen.io.expertIdx << moe.io.expertIdx
+  
+  val dotOutWithLast = util.FlowAddLast(engine.io.scalarOut, True)
+  val dotOutFiltered = adapter.FlowGate.keepTagWithFragment(dotOutWithLast, dotOut2NodeTag)
+  
+  moe.io.expertResultIn.valid := engine.io.scalarOut.valid && engine.io.scalarOut.tuser === Qwen3Tensor.MLP_OUT
+  moe.io.expertResultIn.fragment := engine.io.scalarOut.tdata
+  moe.io.expertResultIn.last := dotOutFiltered.payload.last && engine.io.scalarOut.tuser === Qwen3Tensor.MLP_OUT
+  
+  val moeOutWithTag = Flow(Fragment(util.AxiFrame(Bits(16 bits), userBit = 6)))
+  moeOutWithTag.valid := moe.io.expertResultOut.valid
+  moeOutWithTag.payload.fragment.tdata := moe.io.expertResultOut.fragment
+  moeOutWithTag.payload.last := moe.io.expertResultOut.last
+  moeOutWithTag.payload.fragment.tuser := B(Qwen3Tensor.MLP_OUT, 6 bits)
+  
+  val resOutFiltered = adapter.FlowGate.keepTagWithFragment(resAdd.io.output, List(resOut2NodeTag))
+  val p2sOutFiltered = adapter.FlowGate.keepTagWithFragment(busIn.io.p2sOut, p2sOut2NodeTag)
+  
+  val (nodeIn, _) = adapter.FlowMux(Vec(resOutFiltered, dotOutFiltered, p2sOutFiltered, moeOutWithTag))
+  val nodeOutNoLast = util.FlowThrowLast(nodeIn)
+  
+  val allGatherOut = nodeOutNoLast.m2sPipe()
+  val allReduceOut = nodeOutNoLast.m2sPipe()
+  
+  val directIndex = Flow(Fragment(util.AxiFrame(Bits(16 bits), userBit = 6)))
+  directIndex.valid := sOut.io.zfIndexOut.valid && sOut.io.zfIndexOut.tuser =/= index2NodeTag
+  directIndex.tdata := sOut.io.zfIndexOut.tdata
+  directIndex.tuser := sOut.io.zfIndexOut.tuser
+  directIndex.last := sOut.io.zfIndexOut.last
+  
+  val (indexOut, _) = adapter.FlowMux(Vec(
+    sOut.io.gateIndexOut.m2sPipe(),
+    sOut.io.ugIndexOut.m2sPipe(),
+    directIndex.m2sPipe()
+  ))
+
+  cmdGen.local.bus >> axi.io.bus
+  indexOut >> cmdGen.local.index
+  cmdGen.local.kvBus.arbitrationFrom(szPacker.io.kvBus)
+  cmdGen.local.kvBus.last := szPacker.io.kvBus.last
+  cmdGen.local.kvBus.data := szPacker.io.kvBus.fragment
+  cmdGen.local.kvBus.dest.clearAll()
+  cmdGen.status.enPredictor := stateGen.status.enPredictor
+
+  attn.io.dotOut << engine.io.scalarOut
+
+  siluAct.io.in << sOut.silu.to
+  siluAct.io.out >> sOut.silu.from
+
+  sOut.io.allReduceOut << allReduceOut
+  sOut.io.scalarOut >> engine.io.axpyIn
+
+  ln.io.allGatherOut << allGatherOut
+  ln.io.allReduceOut << allReduceOut
+
+  axi.int.lnScale >> ln.io.lnScale
+  axi.int.preScale >> engine.io.preScale
+  axi.int.postScale >> engine.io.postScale
+  axi.int.zeroInt4 >> busIn.io.zeroInt4
+  axi.int.zeroInt8 >> busIn.io.zeroInt8
+
+  busIn.io.bus << axi.int.bus
+  busIn.io.wkv >> engine.io.wkvIn
+  busIn.io.vecIn << engine.io.vecOut
+
+  vecOut.io.dotOut << engine.io.scalarOut
+  vecOut.io.vecOut >> engine.io.dotIn
+  vecOut.io.engineVecIn << engine.io.vecOut
+
+  resBuf.io.parallelOut >> engine.io.resAdd
+
+  resAdd.io.dotOut << engine.io.scalarOut
+
+
+  cfgInsert.io.cfgIn << cfgGen.io.cfg
+  cfgInsert.io.cfgOut >> engine.io.cfg
+  cfgInsert.io.index << indexOut
+
+
+  vecOut.io.lnOut << ln.io.lnOut
+  vecOut.io.vLocal >> busIn.io.vLocal
+
+  busIn.io.toResBuf >> resBuf.io.parallelIn
+  busIn.io.directOut >> vecOut.io.busVecIn
+
+  resBuf.io.serialOut >> resAdd.io.fromResBuf
+  resBuf.io.serialIn << resAdd.io.toResBuf
+
+  sOut.io.p2sOut.clearAll()
+  sOut.io.allGatherIndexIn << indexOut
+
+  attn.io.ropeOut >> vecOut.io.ropeOut
+  attn.io.softmaxOut >> sOut.io.softmaxOut
+
+  sample.io.logits << allReduceOut
+
+  stateGen.io.busIn.valid := axi.int.bus.fire
+  stateGen.io.busIn.fragment := axi.int.bus.tuser
+  stateGen.io.busIn.last := axi.int.bus.last
+  stateGen.io.gtCnt << cfgInsert.io.gtCnt
+  stateGen.io.tokenIndexFlow.valid := io.tokenIndex.valid
+  stateGen.io.tokenIndexFlow.payload := io.tokenIndex.payload.tuser.resized
+  stateGen.io.engineOut.valid := engine.io.vecOut.valid
+  stateGen.io.engineOut.payload := engine.io.vecOut.tuser
+  stateGen.io.dotOut.valid := engine.io.scalarOut.valid
+  stateGen.io.dotOut.payload := engine.io.scalarOut.tuser
+  stateGen.status.argmaxVld := sample.io.argmax.valid
+  stateGen.status.endOfDecode := sample.io.endOfDecode
+
+  szPacker.io.qScale << attn.io.quantScale
+  szPacker.io.qZero << attn.io.quantZero
+  szPacker.io.qOut << attn.io.afterQuant
+  szPacker.io.kSzOut >> axi.io.kSzOut
+  szPacker.io.vSzOut >> axi.io.vSzOut
+  szPacker.io.nextLayer := stateGen.status.nextLayer
+  szPacker.io.tokenIndexFlow.valid := io.tokenIndex.valid
+  szPacker.io.tokenIndexFlow.payload := io.tokenIndex.payload.tuser.resized
+
+  axi.io.token := stateGen.status.token
+  axi.io.enPredictor := stateGen.status.enPredictor
+  axi.io.postCfgTag := engine.io.postCfgTag
+  axi.io.preCfgTag := engine.io.preCfgTag
+
+  busIn.status.tokenNextHit := stateGen.status.tokenNextHit
+  busIn.status.mlpNextHit := stateGen.status.mlpNextHit
+  busIn.status.vNextHit := stateGen.status.vNextHit
+  busIn.status.flushRes := stateGen.status.flushRes
+  busIn.status.logitsGen := stateGen.status.logitsGen
+
+  attn.status.token := stateGen.status.token
+  ln.status.toLogitsGen := stateGen.status.toLogitsGen
+
+  vecOut.status.tokenIndexFlow.valid := io.tokenIndex.valid
+  vecOut.status.tokenIndexFlow.payload := io.tokenIndex.payload.tuser.resized
+
+  sOut.status.enPredictor := stateGen.status.enPredictor
+  cfgInsert.status.enPredictor := stateGen.status.enPredictor
+  vecOut.status.enPredictor := stateGen.status.enPredictor
+
+  cfgGen.status.enPredictor := stateGen.status.enPredictor
+  cfgGen.status.tokenIndexFlow.valid := io.tokenIndex.valid
+  cfgGen.status.tokenIndexFlow.payload := io.tokenIndex.payload.tuser.resized
+
+  io.toAxiLite.tokenCnt := stateGen.status.token.asBits.resized
+  io.toAxiLite.argMaxVld := sample.io.argmax.valid
+  io.toAxiLite.argMaxIndex := sample.io.argmax.payload
+  io.toAxiLite.prefill := stateGen.status.prefill
+  io.toAxiLite.layerCnt := stateGen.status.layerCnt.asBits.resized
+  io.toAxiLite.debugScalar := engine.io.scalarOut.tdata.resized
+
+  val cmdSel = if (numOfCore == 1 & dataMoverSplit == 1 || numOfCore == 4) in UInt (2 bits) addTag (crossClockDomain) else null
+  if (numOfCore == 1 & dataMoverSplit == 1 || numOfCore == 4) {
+    val cmdSelPipe = RegNext(RegNext(cmdSel))
+    val enFatRelu = RegNext(RegNext(cmdSel =/= 0))
+    cmdGen.status.cmdSel := cmdSelPipe
+    sOut.status.enFatRelu := enFatRelu
+  }
+  else {
+    sOut.status.enFatRelu.clear()
+  }
+}
