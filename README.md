@@ -1,6 +1,6 @@
 # Qwen3-30B-A3B MoE Accelerator (SpinalHDL FP16 IP Heterogeneous Edition)
 
-## 1. Project Significance
+## 1. Project Summary
 This project is a high-fidelity hardware implementation designed to reproduce and validate the architecture proposed in the **Hummingbird+** paper using **SpinalHDL**.
 *   **Core Objective**: To demonstrate the feasibility of running massive-scale Mixture-of-Experts (MoE) models, such as Qwen3-30B-A3B, on resource-constrained heterogeneous FPGA platforms like the Zynq UltraScale+ XCZU3EG.
 *   **Comparative Value**: By utilizing Scala-based parameterized modeling, this project provides a baseline for comparing SpinalHDL against traditional RTL/HLS approaches in terms of development efficiency, resource mapping precision, and timing closure.
